@@ -6,7 +6,7 @@ Cozy roleplay-plugin voor Final Fantasy XIV (Dalamud). **18+.** Een fork van Sla
 
 Voeg in `/xlsettings` → Experimental → Custom Plugin Repositories deze link toe (vul je eigen naam in):
 
-    https://github.com/GEBRUIKERSNAAM/Floofy/releases/latest/download/repo.json
+    https://github.com/Frans17nl/Floofy/releases/latest/download/repo.json
 
 Installeer daarna Floofy via `/xlplugins`. Zet Slappy & Grabby uit.
 
