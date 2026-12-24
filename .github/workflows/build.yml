@@ -1,0 +1,55 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Dalamud ophalen
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/goatcorp/dalamud-distrib/main/latest.zip -OutFile dalamud.zip
+          Expand-Archive dalamud.zip "$env:RUNNER_TEMP\dalamud"
+          "DALAMUD_HOME=$env:RUNNER_TEMP\dalamud" >> $env:GITHUB_ENV
+      - name: Bibliotheken ophalen
+        shell: pwsh
+        run: ./setup-dependencies.ps1
+      - name: Testen
+        run: dotnet run --project tests/Counts/Counts.Tests.csproj
+      - name: Bouwen
+        run: dotnet build source/Floofy.csproj -c Release -p:Platform=x64
+      - name: Inpakken en repo.json maken
+        shell: pwsh
+        run: |
+          $out = 'source/bin/x64/Release'
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item source/Floofy.json, LICENSE $out -Force
+          $files = Get-ChildItem $out | Where-Object { -not $_.PSIsContainer -and $_.Extension -notin '.xml', '.zip' -or $_.Name -eq 'Floofy.RpProps.zip' }
+          Compress-Archive -Path $files.FullName -DestinationPath dist/latest.zip
+          $m = Get-Content source/Floofy.json -Raw | ConvertFrom-Json
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.zip"
+          $m | Add-Member RepoUrl "https://github.com/$env:GITHUB_REPOSITORY"
+          $m | Add-Member DownloadLinkInstall $url
+          $m | Add-Member DownloadLinkUpdate $url
+          $m | Add-Member DownloadLinkTesting $url
+          ConvertTo-Json -InputObject @($m) -Depth 5 | Set-Content dist/repo.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Floofy
+          path: dist/
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/latest.zip dist/repo.json --generate-notes

@@ -1,0 +1,184 @@
+using System.Collections.Generic;
+using Dalamud.Game.ClientState.Keys;
+
+namespace Floofy;
+
+// Key settings can be combos: Alt + Shift + L, or just Alt + Shift. Stored in the same int as before - the low byte
+// is the key (0: modifiers only), these bits the modifiers that go with it. An old single key (Alt, L...) still reads
+// the same.
+public sealed partial class Plugin {
+    internal const int ComboCtrl = 0x100, ComboShift = 0x200, ComboAlt = 0x400, ComboMods = ComboCtrl | ComboShift | ComboAlt;
+
+    private static int ModFlag(VirtualKey key) => key switch {
+        VirtualKey.CONTROL or VirtualKey.LCONTROL or VirtualKey.RCONTROL => ComboCtrl,
+        VirtualKey.SHIFT or VirtualKey.LSHIFT or VirtualKey.RSHIFT => ComboShift,
+        VirtualKey.MENU or VirtualKey.LMENU or VirtualKey.RMENU => ComboAlt,
+        _ => 0,
+    };
+
+    /// <summary>The modifiers a combo needs, and its key (0: none) - an old single modifier key counted as a modifier.</summary>
+    private static (int Mods, VirtualKey Key) SplitCombo(int combo) {
+        var key = (VirtualKey)(combo & 0xFF);
+        var mods = combo & ComboMods;
+        if(ModFlag(key) is var flag and not 0) { mods |= flag; key = 0; }
+        return (mods, key);
+    }
+
+    private static int ModsDown() =>
+        (KeyDown(VirtualKey.CONTROL) ? ComboCtrl : 0) | (KeyDown(VirtualKey.SHIFT) ? ComboShift : 0) | (KeyDown(VirtualKey.MENU) ? ComboAlt : 0);
+
+    /// <summary>The combo held now: all its modifiers and its key down (others may be down too) - never while you're
+    /// typing (the chat box, or any text field): the keys are the text's then.</summary>
+    private static bool keysOff;   // (the wrong job, the wrong HUD layout, the weapon out: no key of ours - KeyConditions.cs)
+
+    /// <summary>(The phone in Selfie) its aim key: every other key of ours on the same modifier / key off till it's put
+    /// away - Shift for the aim, Shift for a kiss: only the aim. 0: none.</summary>
+    internal static int phoneAimClaim;
+
+    internal static bool ComboDown(int combo) {
+        if(combo == 0 || typingNow || keysOff) return false;
+        var (mods, key) = SplitCombo(combo);
+        if(phoneAimClaim != 0 && combo != phoneAimClaim) {
+            var (aimMods, aimKey) = SplitCombo(phoneAimClaim);
+            if((mods & aimMods) != 0 || (aimKey != 0 && key == aimKey)) return false;
+        }
+        var down = ModsDown();
+        if((down & mods) != mods) return false;
+        if(key == 0 ? mods == 0 : !ComboKeyDown(key, mods)) return false;
+        // (another of your keys that's this one and more - Ctrl + 1 against 1, Alt + X against Alt - held whole: that one,
+        // not this)
+        foreach(var other in combosSet) {
+            if(other == combo) continue;
+            var (otherMods, otherKey) = SplitCombo(other);
+            if((otherMods & mods) != mods || (key != 0 && otherKey != key)) continue;
+            if(otherMods == mods && (key != 0 || otherKey == 0)) continue;   // (not more than this one)
+            if((down & otherMods) == otherMods && (otherKey == 0 || ComboKeyDown(otherKey, otherMods))) return false;
+        }
+        return true;
+    }
+
+    /// <summary>A combo's key down: one with modifiers (or any, with Override game keybinds) read from Windows - the game's own
+    /// state of it is cleared (ComboKeysTick).</summary>
+    private static bool ComboKeyDown(VirtualKey key, int mods) =>
+        (mods != 0 || overridingGameKeybinds) && !MouseKey(key) ? (GetAsyncKeyState((int)key) & 0x8000) != 0 && GameInFront() : KeyDown(key);
+
+    private static bool overridingGameKeybinds;
+
+    /// <summary>Every game tick, before the game reads its keys: a combo with modifiers held whole - its key kept from the
+    /// game (Alt + Numpad 1 doesn't do what Numpad 1 does too). With Override game keybinds, single keys too. Not while you're
+    /// typing or setting a key.</summary>
+    private void ComboKeysTick() {
+        overridingGameKeybinds = config.OverrideGameKeybinds && config.Enabled && Client.IsLoggedIn;
+        if(typingNow || keysOff || CapturingKey != 0 || !config.Enabled) return;
+        var down = ModsDown();
+        if(down == 0 && !overridingGameKeybinds) return;
+        try {
+            foreach(var combo in combosSet) {
+                var (mods, key) = SplitCombo(combo);
+                if(key == 0 || MouseKey(key)) continue;
+                if(mods == 0 ? !overridingGameKeybinds : (down & mods) != mods) continue;
+                if(Keys.IsVirtualKeyValid(key) && Keys[key]) Keys[key] = false;
+            }
+        } catch(System.Exception ex) {
+            Log.Warning($"[keys] combo keys: {ex.Message}");
+        }
+    }
+
+    private static int[] combosSet = System.Array.Empty<int>();   // (every key you've set - Plugin.cs keeps it up to date)
+
+    private void NoteCombos() {
+        var all = new[] { config.Key, config.GroupKey, config.HandLockKey, config.UpDownMirrorKey, config.HoldHandsKey, config.LetGoKey, config.UndressKey,
+                          config.KissKey, config.LipKissKey, config.CrouchKey, config.LeftHandKey, config.RightHandKey, config.SlideKey, config.CarryKey, config.LeashKey, config.HugKey, config.PhoneAimKey, config.ToysStopKey,
+                          config.ClimaxKey, config.CumKey, config.CumAimKey, config.MilkKey, config.TailDragKey, config.ToyMotionKey };
+        var set = new List<int>(all.Length);
+        foreach(var one in all) if(one != 0 && !set.Contains(one)) set.Add(one);
+        combosSet = set.ToArray();
+    }
+
+    internal static string ComboLabel(int combo) {
+        if(combo == 0) return "Not set";
+        var (mods, key) = SplitCombo(combo);
+        var parts = new List<string>();
+        if((mods & ComboCtrl) != 0) parts.Add("Ctrl");
+        if((mods & ComboShift) != 0) parts.Add("Shift");
+        if((mods & ComboAlt) != 0) parts.Add("Alt");
+        if(key != 0) parts.Add(KeyLabel(key));
+        return string.Join(" + ", parts);
+    }
+
+    // ---- typing: the game's chat box (or any text field of its), or one of ours / another plugin's
+    private static bool typingNow;
+
+    /// <summary>Every frame (UI, first): whether you're typing somewhere.</summary>
+    private static unsafe void UpdateTyping() {
+        var typing = false;
+        try {
+            if(Dalamud.Bindings.ImGui.ImGui.GetIO().WantTextInput) typing = true;
+            var atk = FFXIVClientStructs.FFXIV.Client.UI.RaptureAtkModule.Instance();
+            if(!typing && atk != null && atk->AtkModule.IsTextInputActive()) typing = true;
+        } catch(System.Exception) { }
+        typingNow = typing;
+    }
+
+    // ---- hold or toggle: a toggle key is pressed once on, once off
+    private sealed class KeyMode { public bool Was, On; }
+    private readonly KeyMode holdHandsMode = new();
+
+    /// <summary>The key's on now: held (hold), or pressed on and not off again yet (toggle).</summary>
+    private bool KeyOn(KeyMode mode, int combo, bool toggle) {
+        var down = combo != 0 && CapturingKey == 0 && ComboDown(combo);
+        if(!toggle) { mode.On = false; mode.Was = down; return down; }
+        if(down && !mode.Was) mode.On = !mode.On;
+        mode.Was = down;
+        if(combo == 0) mode.On = false;
+        return mode.On;
+    }
+
+    // ---- setting one: hold the keys - a key with the modifiers held sets it at once; only modifiers: set when let go
+    private int captureMods;
+
+    /// <summary>While a key setting is being set: the combo so far ("Alt + Shift + ..."), or the one chosen (Done).</summary>
+    private int captureFor;          // (which setting's being set - a new one: the mouse has to be let go of first)
+    private bool captureArmed;
+    internal int CaptureMouseGuard;  // (a mouse button was just set: its letting go isn't a click on the setting's button again)
+    private static readonly VirtualKey[] MouseKeys = { VirtualKey.LBUTTON, VirtualKey.RBUTTON, VirtualKey.MBUTTON, VirtualKey.XBUTTON1, VirtualKey.XBUTTON2 };
+
+    /// <summary>No longer waiting for a key (its windows closed): what it had so far forgotten too, or the next one starts with it.</summary>
+    internal void CancelCapture() {
+        CapturingKey = 0;
+        captureMods = 0; captureFor = 0; captureArmed = false;
+    }
+
+    internal void CaptureGuardTick() {
+        if(CaptureMouseGuard <= 0) return;
+        foreach(var button in MouseKeys) if(MouseKeyDown(button)) { CaptureMouseGuard = 3; return; }
+        CaptureMouseGuard--;
+    }
+
+    internal (bool Done, bool Cancelled, int Combo) CaptureCombo() {
+        if(KeyDown(VirtualKey.ESCAPE)) { captureMods = 0; captureFor = 0; return (true, true, 0); }
+        var mods = ModsDown();
+        // a mouse button: any of them - once the click that started this has been let go of
+        if(CapturingKey != captureFor) { captureFor = CapturingKey; captureArmed = false; }
+        var pressed = (VirtualKey)0;
+        foreach(var button in MouseKeys) if(MouseKeyDown(button)) { pressed = button; break; }
+        if(!captureArmed) { if(pressed == 0) captureArmed = true; }
+        else if(pressed != 0) {
+            captureMods = 0; captureFor = 0; CaptureMouseGuard = 3;
+            return (true, false, (int)pressed | mods);
+        }
+        foreach(var key in Keys.GetValidVirtualKeys()) {
+            if(MouseKey(key) || key == VirtualKey.ESCAPE || ModFlag(key) != 0 || !Keys[key]) continue;
+            var chosen = (int)key | mods;
+            captureMods = 0; captureFor = 0;
+            return (true, false, chosen);
+        }
+        captureMods |= mods;
+        if(mods == 0 && captureMods != 0) {
+            var chosen = captureMods;
+            captureMods = 0; captureFor = 0;
+            return (true, false, chosen);
+        }
+        return (false, false, captureMods);
+    }
+}

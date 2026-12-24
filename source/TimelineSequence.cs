@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using Dalamud.Bindings.ImGui;
+using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
+
+namespace Floofy;
+
+// A sequence made out of a plain loop (the timeline window: Play the test sequence): the same few frames looping, only
+// played at other speeds - slow, building, hard, in bursts, flat out - then eased into the deepest frame of a thrust
+// (from the recording's depth) and held there, pumping a little on each throb as it comes (the climax's shots and the
+// receiver's spasms fired with it); then slid to the shallowest frame to rest - barely rocking - and back at it.
+// Everything you and the partner play goes by it together, so the two stay in step. On your screen only.
+public sealed partial class Plugin {
+    private sealed class SeqPart {
+        public string Name = string.Empty;
+        public double Length;
+        public float From, To;        // (speed at its start and end - eased between)
+        public int Mode;              // (0 played at speed, 1 bursts, 2 held deep and pumping, 3 resting at the shallowest)
+        public float Mood, Moans = 1f;   // (the faces: how far gone at least - a minus: calmed to that; the moans: how often)
+    }
+
+    // (the start of a climax: from where it's going, speeding up - no pauses - to coming, resting, and back at it)
+    private static readonly SeqPart[] TestSequence = {
+        new() { Name = "Speeding up", Length = 4, From = 1.0f, To = 1.3f, Mood = 0.45f, Moans = 1.2f },
+        new() { Name = "Hard", Length = 5, From = 1.3f, To = 1.5f, Mood = 0.6f, Moans = 1.5f },
+        new() { Name = "Faster", Length = 3, From = 1.5f, To = 1.7f, Mood = 0.75f, Moans = 1.8f },
+        new() { Name = "About to come", Length = 1.5, From = 1.7f, To = 1.85f, Mood = 0.9f, Moans = 2.2f },
+        new() { Name = "Came", Length = 6, Mode = 2, Mood = 1f, Moans = 0.6f },
+        new() { Name = "Rest", Length = 7, From = 0.75f, To = 0.75f, Mood = -0.35f, Moans = 0.35f },
+        new() { Name = "Back at it", Length = 3, From = 0.75f, To = 1.0f, Mood = 0.4f, Moans = 1f },
+    };
+
+    private double seqAt = -1;
+    private float seqBase = 1f;   // (the DPS speed it started from - already going fast, it comes on fast)
+    private int seqPart = -1;
+    private double seqPartAt;
+    private readonly Dictionary<nint, float> seqSpeeds = new();     // (each animation's own speed before)
+    private float seqFrame;                                          // (held: where - frames)
+    private float seqHoldFrom, seqHoldTo;                            // (sliding into the hold: from where to where)
+    private int seqFrames = 1;
+    private readonly HashSet<nint> seqGivers = new(), seqTakers = new();
+    private double seqCameAt = -1;
+    private int seqBeatTaker, seqBeatGiver;
+    private double seqStrainAt;
+    private readonly double[] seqThrobs = { 0.15, 0.85, 1.6, 2.4, 3.3, 4.3 };
+
+    internal bool SequenceOn => seqAt >= 0;
+    // (the bob's pace in it: how much faster than when it started (slower, resting) - and whose chain it plays; read by the
+    // bone update)
+    private volatile float seqOralPace = 1f;
+    private volatile nint[] seqOralGroup = Array.Empty<nint>();
+    // (watching: a DPS near you that you're not in - a pair in it pressed the heart. Played here as they play it - its
+    // speeding up, held deep and pumping - nobody here coming with it: theirs come from their own plugins)
+    private nint seqLead;
+    private bool SequenceWatching => seqLead != 0;
+    /// <summary>Whose chain the sequence plays: theirs you're watching - else yours (or your timeline target's).</summary>
+    private nint SequenceLead() => seqLead != 0 ? seqLead : TimelineWho();
+    internal string SequencePartName => seqPart >= 0 && seqPart < TestSequence.Length ? TestSequence[seqPart].Name : string.Empty;
+
+    internal void SequenceStart(nint watch = 0) {
+        if(SequenceOn) SequenceStop();
+        seqLead = watch;
+        if(watch == 0) CountClimax();   // (the big heart's climax - yours, or a pair's press: one for the stats)
+        if(TimelinePausedNow) TimelinePause(false);
+        seqBase = watch == 0 ? SequenceBase() : WatchedSpeed(watch);
+        seqAt = clock.Elapsed.TotalSeconds;
+        seqPart = -1;
+        seqSpeeds.Clear();
+        var total = 0.0; foreach(var part in TestSequence) total += part.Length;
+        if(IsDev() && LoggingOn) CaptureStart(total + 2);   // (the dev's, logging on: every frame of it written down - to see what went wrong)
+    }
+
+    internal unsafe void SequenceStop() {
+        if(!SequenceOn) return;
+        seqAt = -1;
+        seqPart = -1;
+        seqCameAt = -1;
+        seqOralPace = 1f;
+        seqOralGroup = Array.Empty<nint>();
+        moanPace = 1f;
+        moanPaced.Clear();
+        // (each played on at its own speed again - only what's still playing)
+        var live = new HashSet<nint>();
+        foreach(var actor in TimelineGroup(SequenceLead())) if(ObjectAlive(actor)) live.UnionWith(AnimationControls(actor, includeEasedOut: true));
+        seqLead = 0;
+        foreach(var (pointer, speed) in seqSpeeds)
+            if(live.Contains(pointer)) ((hkaDefaultAnimationControl*)pointer)->PlaybackSpeed = speed;
+        seqSpeeds.Clear();
+    }
+
+    /// <summary>The recording of what they play now (for its depth) - null: not recorded.</summary>
+    private TimelineRecording? SequenceRecording(nint who, int frames) {
+        var (key, _, file) = TimelineNowOf(who);
+        return TimelineRecordings.TryGetValue(TimelineKeyOf(file, key), out var rec) && rec.Frames == frames ? rec : null;
+    }
+
+    /// <summary>The nearest frame ahead (from <paramref name="from"/>, going round) as deep as the deepest - or, shallow, as
+    /// shallow as the shallowest.</summary>
+    /// <summary>(Only within the next thrust - a loop of many thrusts isn't run through to find its deepest one.)</summary>
+    private static int SequenceFind(TimelineRecording? rec, int from, int frames, bool deep) {
+        if(rec == null || rec.Depth.Length != frames) return from;
+        // (how long a thrust is: the gap between the deep points - else a second's worth)
+        var within = Math.Min(frames, SequenceThrust(rec, frames) + 2);
+        var best = from;
+        var bestDepth = deep ? float.MinValue : float.MaxValue;
+        for(var step = 0; step < within; step++) {
+            var i = (from + step) % frames;
+            if(!rec.Seen[i]) continue;
+            var d = rec.Depth[i];
+            if(deep ? d > bestDepth + 1e-5f : d < bestDepth - 1e-5f) { bestDepth = d; best = i; }
+        }
+        return best;
+    }
+
+    /// <summary>How many frames one thrust takes (from the depth's ups and downs) - 30 if it can't tell.</summary>
+    private static int SequenceThrust(TimelineRecording rec, int frames) {
+        float lo = float.MaxValue, hi = float.MinValue;
+        for(var i = 0; i < frames; i++) if(rec.Seen[i]) { lo = MathF.Min(lo, rec.Depth[i]); hi = MathF.Max(hi, rec.Depth[i]); }
+        if(hi - lo < 0.002f) return 30;
+        var middle = (lo + hi) / 2;
+        var crossings = 0;
+        for(var i = 1; i < frames; i++) if(rec.Seen[i] && rec.Seen[i - 1] && rec.Depth[i - 1] < middle && rec.Depth[i] >= middle) crossings++;
+        return crossings > 0 ? Math.Clamp(frames / crossings, 6, 120) : 30;
+    }
+
+    /// <summary>(Every frame, UI) the sequence a frame on: the speed set - or, held, the frame.</summary>
+    private unsafe void UpdateSequence() {
+        if(!SequenceOn) return;
+        var who = SequenceLead();
+        if(who == 0 || (SequenceWatching && !ObjectAlive(who)) || TimelineBase(who, out var time, out var length) == null || length <= 0) { SequenceStop(); return; }
+        var now = clock.Elapsed.TotalSeconds;
+        var t = now - seqAt;
+        // which part
+        var part = 0;
+        var partStart = 0.0;
+        while(part < TestSequence.Length && t >= partStart + TestSequence[part].Length) { partStart += TestSequence[part].Length; part++; }
+        if(part >= TestSequence.Length) { SequenceStop(); if(LoggingOn) Log.Debug("[climax] sequence done"); return; }
+        var p = TestSequence[part];
+        var into = t - partStart;
+        var group = TimelineGroup(who);
+        SequenceMood(group, p, now);
+        // (only what plays this animation - the same length as it; the face's and the ears' own little ones left alone,
+        // they came apart from the head held at another time)
+        var controls = new List<nint>();
+        foreach(var actor in group) {
+            if(TimedByIpc(actor)) continue;   // (its playing's the other plugin's: it comes, at that speed)
+            var lead = TimelineBase(actor, out _, out var leadLength);
+            foreach(var pointer in AnimationControls(actor)) {
+                var c = (hkaDefaultAnimationControl*)pointer;
+                var d = c->hkaAnimationControl.Binding.ptr->Animation.ptr->Duration;
+                if(lead != null && MathF.Abs(d - leadLength) < 0.05f) controls.Add(pointer);
+            }
+        }
+        foreach(var pointer in controls) {
+            var c = (hkaDefaultAnimationControl*)pointer;
+            if(!seqSpeeds.ContainsKey(pointer) && float.IsFinite(c->PlaybackSpeed) && c->PlaybackSpeed > 0) seqSpeeds[pointer] = DpsOwnSpeed(pointer, c->PlaybackSpeed);
+        }
+        seqFrames = Math.Max(1, (int)MathF.Round(length * TimelineFps));
+        var frameNow = time * TimelineFps;
+        // (a new part: where a hold goes found now)
+        if(part != seqPart) {
+            seqPart = part;
+            seqPartAt = now;
+            if(p.Mode is 2 or 3) {
+                var rec = SequenceRecording(who, seqFrames);
+                var target = SequenceFind(rec, (int)frameNow, seqFrames, p.Mode == 2);
+                seqHoldFrom = frameNow;
+                seqHoldTo = target < frameNow ? target + seqFrames : target;   // (forward, round the loop - never backward)
+                seqFrame = frameNow;
+                if(p.Mode == 2) {
+                    seqCameAt = now; seqBeatTaker = 0; seqBeatGiver = 0;
+                    seqGivers.Clear();
+                    seqTakers.Clear();
+                    foreach(var (from, on, which, _) in dpsNow) {
+                        var reversed = OralLicked(from, on, which) || HandFingers(from, on, which);
+                        var (giver, taker) = reversed ? (on, from) : (from, on);
+                        if(moanPaced.Contains(giver)) seqGivers.Add(giver);
+                        if(moanPaced.Contains(taker)) seqTakers.Add(taker);
+                    }
+                    seqGivers.ExceptWith(seqTakers);
+                    foreach(var actor in seqGivers) moanPeaks.Enqueue((actor, now, false));
+                    foreach(var actor in seqTakers) moanPeaks.Enqueue((actor, now, true));
+                    // (the climax with it: the shots if it's yours going in, the spasms if it's in you)
+                    if(SequenceWatching) {   // (watched: the giver and taker of theirs - nobody here comes)
+                        goto held;
+                    }
+                    var me = SelfActor()?.Address ?? 0;
+                    var giving = false; var givingInHole = false; var taking = false;
+                    foreach(var (from, on, which, _) in dpsNow) {
+                        if(OralLicked(from, on, which)) { if(from == me) taking = true; continue; }   // (licked: you take it; licking: nothing of yours in anything)
+                        if(from == me) { giving = true; if(!DpsHand(which) && which != DpsTits) givingInHole = true; }   // (between the breasts: out in the open, as in a hand)
+                        if(on == me && !DpsHand(which) && which != DpsTits) taking = true;
+                    }
+                    // (yours in a hole: it throbs, and it stays in there - nothing shot out; in a hand: it shoots; taking
+                    // it with one of your own: you shoot, from the moment you come)
+                    if(giving && PenisZone >= 0) ClimaxStart(inside: givingInHole);
+                    if(taking || FingeredNow(me)) ReceiverClimaxStart();   // (fingered: your body comes - nothing shot)
+                    if(taking && !giving && MeHasPenis) ClimaxStart();
+                    // (your copy - it has no plugin of its own: it comes here too - in a hole, throbbing; in a hand, shooting)
+                    // (no penis on it - fingered, licked: nothing shot - its body comes, as yours would)
+                    // (an actor of yours the same - each once)
+                    {
+                        var cameHere = new HashSet<nint>();
+                        foreach(var (from, on, which, _) in dpsNow) {
+                            if(!LocalOne(from) || (on != me && !LocalOne(on)) || !cameHere.Add(from)) continue;
+                            if(OralLicked(from, on, which) || HandFingers(from, on, which)) OtherReceiverStart(from);
+                            if(!OralLicked(from, on, which) && Fingered(from) != true) OtherClimaxStart(from, !DpsHand(which) && which != DpsTits);
+                        }
+                    }
+                    GposeGroupClimax(me);   // (GPose: the posed actors come too)
+                    held: ;
+                }
+            }
+        }
+        if(p.Mode is 0 or 1) {
+            var ease = (float)Math.Clamp(into / p.Length, 0, 1);
+            // (from the DPS speed it was going at: never slower than that on the way up; resting slower than it, and
+            // back at it to it)
+            var rest = MathF.Min(0.75f, seqBase);
+            // (already going faster than usual: it still builds from there - less the faster it was: 100% up to 185%,
+            // 200% to about 265%, 300% to about 350%, 400% to 430%)
+            float Climb(float at) {
+                if(seqBase <= 1f) return MathF.Max(at, seqBase);
+                var extra = 0.85f - 0.55f * Math.Clamp((seqBase - 1f) / 3f, 0f, 1f);
+                return seqBase + extra * Math.Clamp((at - 1f) / 0.85f, 0f, 1f);
+            }
+            var (from, to) = p.Name switch {
+                "Rest" => (rest, rest),
+                "Back at it" => (rest, seqBase),
+                _ => (Climb(p.From), Climb(p.To)),
+            };
+            var speed = from + (to - from) * (ease * ease * (3 - 2 * ease));
+            // (a mouth bobbing on a shaft in it: paced by it too, against where it started - Oral.cs)
+            seqOralPace = seqBase > 0.01f && float.IsFinite(speed) ? speed / seqBase : 1f;
+            seqOralGroup = group.ToArray();
+            foreach(var pointer in controls) {
+                var c = (hkaDefaultAnimationControl*)pointer;
+                var own = seqSpeeds.TryGetValue(pointer, out var s) ? s : 1f;
+                c->PlaybackSpeed = own * speed;
+            }
+            return;
+        }
+        // held: slid into the deepest (or shallowest) frame, then pumping (or barely rocking) round it
+        // (getting there: going on at the pace it had - coming: as fast as the last part, slowing into it; resting: slowly)
+        var pace = p.Mode == 2 ? 1.85f * TimelineFps : 0.35f * TimelineFps;   // (frames a second)
+        var reach = MathF.Max(seqHoldTo - seqHoldFrom, 0.01f);
+        var needs = reach / pace * 1.6f;                                     // (eased: a little longer than flat out)
+        var slide = (float)Math.Clamp(into / needs, 0, 1);
+        var eased = 1f - (1f - slide) * (1f - slide);                       // (fast to start, slowing as it arrives)
+        var at = seqHoldFrom + reach * eased;
+        if(slide >= 1f) {
+            var since = (float)(into - needs);
+            if(p.Mode == 2) {
+                // (in deep: pushed home on each of the receiver's waves - drifting back a few frames as it lets go - so
+                // the push, the clench and the recoil are one moment, not two timers fighting; shallower as it goes on)
+                var left = MathF.Max(0f, (float)p.Length - (float)needs);
+                var fade = 1f - 0.6f * Math.Clamp(since / MathF.Max(left, 0.1f), 0f, 1f);
+                var rt = clock.Elapsed.TotalSeconds - receiverClimaxAt;
+                float home;
+                if(rt > ReceiverBuild && rt < ReceiverBuild + ReceiverPeak + ReceiverAfter) home = MathF.Min(1f, ReceiverWave(rt - ReceiverBuild) * 1.3f);
+                else home = 0.5f + 0.5f * MathF.Cos(MathF.PI * 2f * since / 1.3f);
+                at = seqHoldTo - 3.5f * fade * (1f - home) - 0.5f * (0.5f + 0.5f * MathF.Sin(since * 2.4f));
+            } else {
+                at = seqHoldTo + 1.2f * MathF.Sin(since * MathF.PI * 2f / 3.2f);
+            }
+        }
+        seqFrame = at;
+        var seconds = ((at % seqFrames) + seqFrames) % seqFrames / TimelineFps;
+        foreach(var pointer in controls) {
+            var c = (hkaDefaultAnimationControl*)pointer;
+            var duration = c->hkaAnimationControl.Binding.ptr->Animation.ptr->Duration;
+            if(!float.IsFinite(duration) || duration <= 0) continue;
+            c->PlaybackSpeed = 0f;
+            c->hkaAnimationControl.LocalTime = seconds % duration;
+        }
+    }
+
+    /// <summary>The faces and moans going with it: how far gone, how often they moan - and, coming, a face and a moan on
+    /// each beat: the taker's on each of their waves, the giver's on each throb.</summary>
+    private void SequenceMood(List<nint> group, SeqPart p, double now) {
+        moanPaced.Clear();
+        moanPaced.UnionWith(group);
+        moanPace = p.Moans;
+        foreach(var actor in moanPaced) FaceDrive(actor, p.Mood);
+        // (about to: strained, now and then)
+        if(p.Name == "About to come" && now >= seqStrainAt) { seqStrainAt = now + 0.4; foreach(var actor in moanPaced) FaceDrive(actor, p.Mood, 3); }
+        if(seqCameAt < 0) return;
+        var since = now - seqCameAt;
+        // (the taker: on each wave - as the spasms have them)
+        while(seqBeatTaker < ReceiverWaves.Length && since >= ReceiverBuild + ReceiverWaves[seqBeatTaker]) {
+            foreach(var actor in seqTakers) if(moanPaced.Contains(actor)) FaceDrive(actor, 1f, 1);
+            seqBeatTaker++;
+        }
+        // (the giver: on each throb)
+        while(seqBeatGiver < ClimaxPulses.Length && since >= ClimaxPulses[seqBeatGiver]) {
+            foreach(var actor in seqGivers) if(moanPaced.Contains(actor)) FaceDrive(actor, 1f, 1);
+            seqBeatGiver++;
+        }
+        // (resting: the glow after, once)
+        if(p.Name == "Rest" && seqCameAt >= 0 && since > 0) {
+            foreach(var actor in moanPaced) FaceDrive(actor, -0.35f, 2);
+            seqCameAt = -1;
+        }
+    }
+
+    /// <summary>(The timeline window) the sequence's row: play / stop, and what part it's in.</summary>
+    internal void DrawSequenceRow(bool recorded) {
+        if(SequenceOn) {
+            if(ImGui.Button("Stop sequence")) SequenceStop();
+            ImGui.SameLine();
+            var total = 0.0; foreach(var part in TestSequence) total += part.Length;
+            ImGui.TextUnformatted($"{SequencePartName}   ({clock.Elapsed.TotalSeconds - seqAt:0.0} / {total:0} s)");
+        } else {
+            if(ImGui.Button("Play the test sequence")) SequenceStart();
+            if(ImGui.IsItemHovered()) PluginTip.Text("This loop, at other speeds: slow, building, hard, bursts, flat out - held deep to come, rest, back at it.");
+            if(!recorded) { ImGui.SameLine(); ImGui.TextDisabled("(record it first for the deep hold)"); }
+        }
+    }
+}

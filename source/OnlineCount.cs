@@ -1,0 +1,35 @@
+using System;
+
+namespace Floofy;
+
+// How many are connected to the sync server now (its /health page) - asked every 30 s while a window showing it is open.
+public sealed partial class Plugin {
+    private static readonly System.Net.Http.HttpClient health = new(SyncEndpoint.CreateHandler()) { Timeout = TimeSpan.FromSeconds(8), MaxResponseContentBufferSize = 4096 };   // ("ok 12": more than that isn't the count)
+    private DateTime onlineAskedAt = DateTime.MinValue;
+    internal volatile string onlineText = "...";
+    private volatile bool onlineAsking;
+
+    /// <summary>(A window showing it, every frame:) asked again if it's been 30 s.</summary>
+    internal void KeepOnlineCount() {
+        if(!onlineAsking && (DateTime.UtcNow - onlineAskedAt).TotalSeconds > 30) AskOnline();
+    }
+
+    internal void AskOnline() {
+        if(onlineAsking) return;
+        onlineAskedAt = DateTime.UtcNow;
+        var endpoint = syncEndpoint;
+        if(endpoint == null) { onlineText = "invalid server"; return; }
+        var url = endpoint.Health;
+        onlineAsking = true;
+        System.Threading.Tasks.Task.Run(async () => {
+            try {
+                var text = (await health.GetStringAsync(url)).Trim();
+                if(endpoint == syncEndpoint) onlineText = text.StartsWith("ok ", StringComparison.Ordinal) ? $"{text[3..]} online" : "?";
+            } catch(Exception) {
+                if(endpoint == syncEndpoint) onlineText = "server not answering";
+            } finally {
+                onlineAsking = false;
+            }
+        });
+    }
+}
