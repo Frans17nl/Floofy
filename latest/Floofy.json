@@ -1,0 +1,24 @@
+{
+  "Author": "CandyApple, Floofy fork",
+  "Name": "Floofy",
+  "InternalName": "Floofy",
+  "AssemblyVersion": "0.2.0",
+  "Description": "18+ only. Cozy roleplay plugin, a fork of Slappy & Grabby (GPL-3.0). Settings: /floofy",
+  "ApplicableVersion": "any",
+  "Tags": [
+    "physics",
+    "jiggle",
+    "fun",
+    "hands",
+    "sync",
+    "leash",
+    "nsfw"
+  ],
+  "DalamudApiLevel": 15,
+  "LoadRequiredState": 0,
+  "LoadSync": false,
+  "CanUnloadAsync": false,
+  "LoadPriority": 0,
+  "Punchline": "Cozy roleplay interactions with synced pairs (18+)",
+  "AcceptsFeedback": true
+}
